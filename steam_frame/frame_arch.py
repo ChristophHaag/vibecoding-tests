@@ -40,6 +40,20 @@ SYNC_FILES = ("frame_arch.py", "FRAME_ARCH.md")
 IMAGE = "localhost/frame-arch:base"
 SEED_IMAGE = "localhost/frame-arch:bootstrap"
 MARKER = "environment.json"
+# Live view of the host devtmpfs; nodes created after start (USB hubs) appear here.
+LIVE_DEV = "/run/frame-dev"
+# Runs as container root on every entry. /dev/bus only exists on the host while
+# a USB host port is active, so link it instead of bind-mounting a fixed source;
+# replace the snapshot that --privileged copies at start (possibly stale).
+LINK_DEV_BUS = rf"""
+set -eu
+target={LIVE_DEV}/bus
+[ "$(readlink /dev/bus 2>/dev/null || true)" = "$target" ] && exit 0
+awk '$5 == "/dev/bus" || index($5, "/dev/bus/") == 1 {{print $5}}' /proc/self/mountinfo | sort -r |
+while read -r point; do umount -l "$point"; done
+rm -rf /dev/bus
+ln -s "$target" /dev/bus
+"""
 
 SETUP = r"""
 set -eu
@@ -528,12 +542,12 @@ class Environment:
             "--env", f"HOME={home}", "--env", f'USER={self.config["user"]}',
             "--env", f'LOGNAME={self.config["user"]}', "--env", "LANG=C.UTF-8",
             "--volume", f"{self.home_source()}:{home}:rw",
+            "--volume", f"/dev:{LIVE_DEV}:rw,rslave",
         ]
         if self.config.get("host_mount", False):
             arguments += ["--volume", "/:/run/host:rw,rslave"]
         mounts = (
             (Path("/dev/dri"), "/dev/dri", "rw,rslave"),
-            (Path("/dev/bus/usb"), "/dev/bus/usb", "rw,rslave"),
             (Path("/dev/input"), "/dev/input", "rw,rslave"),
             (Path("/dev/snd"), "/dev/snd", "rw,rslave"),
             (Path("/dev/video-dec0"), "/dev/video-dec0", "rw"),
@@ -559,19 +573,11 @@ class Environment:
             arguments += ["--env", "XR_RUNTIME_JSON=/opt/steamvr/steamxr_linuxarm64.json"]
         self.podman(*arguments, IMAGE, "/usr/bin/sleep", "infinity", log=self.directory / "create.log")
 
-    def mount_host(self):
-        if self.config["phase"] != "ready":
-            raise Error("Creation must finish before adding host filesystem access")
-        info = json.loads(self.podman("inspect", self.name, capture_output=True, text=True).stdout)[0]
-        if any(
-            mount["Source"] == "/" and mount["Destination"] == "/run/host" and mount["RW"]
-            for mount in info["Mounts"]
-        ):
-            self.config["host_mount"] = True
-            self.save()
-            print(f"{self.name} already exposes the host filesystem at /run/host")
-            return
-        backup = self.name + "-host-mount-backup"
+    def inspect(self):
+        return json.loads(self.podman("inspect", self.name, capture_output=True, text=True).stdout)[0]
+
+    def recreate_container(self, info, *, backup, log, changes=None, verify=None):
+        """Recreate the container with current options, preserving its system via commit."""
         if self.container_exists(backup):
             raise Error(f"Migration backup {backup} already exists; resolve it before retrying, without deleting the environment")
         original = self.config.copy()
@@ -584,21 +590,21 @@ class Environment:
             ):
                 raise Error("Running encrypted environment does not have its expected unlocked home; refusing migration")
         renamed = False
-        log = self.directory / "host-mount.log"
         try:
             if running:
                 self.stop_container(info=info, log=log)
             self.podman("commit", self.name, IMAGE, log=log)
             self.podman("rename", self.name, backup, log=log)
             renamed = True
-            self.config["host_mount"] = True
+            self.config.update(changes or {})
             self.create_container()
             if running:
                 self.podman("start", self.name, log=log)
-                self.podman("exec", self.name, "/usr/bin/test", "-d", "/run/host" + self.config["host_home"], log=log)
+                if verify:
+                    self.podman("exec", self.name, *verify, log=log)
             self.save()
         except (Error, OSError, subprocess.CalledProcessError, KeyboardInterrupt) as error:
-            print(f"Host-mount migration failed: {error}; restoring the previous container", file=sys.stderr)
+            print(f"Recreating the container failed: {error}; restoring the previous container", file=sys.stderr)
             self.config = original
             if renamed:
                 if self.container_exists():
@@ -609,7 +615,40 @@ class Environment:
             self.save()
             raise
         self.podman("rm", backup, log=log)
+
+    def mount_host(self):
+        if self.config["phase"] != "ready":
+            raise Error("Creation must finish before adding host filesystem access")
+        info = self.inspect()
+        if any(
+            mount["Source"] == "/" and mount["Destination"] == "/run/host" and mount["RW"]
+            for mount in info["Mounts"]
+        ):
+            self.config["host_mount"] = True
+            self.save()
+            print(f"{self.name} already exposes the host filesystem at /run/host")
+            return
+        self.recreate_container(
+            info, backup=self.name + "-host-mount-backup", log=self.directory / "host-mount.log",
+            changes={"host_mount": True},
+            verify=("/usr/bin/test", "-d", "/run/host" + self.config["host_home"]),
+        )
         print(f"{self.name} now exposes the host filesystem read-write at /run/host")
+
+    def ensure_live_dev(self):
+        """Upgrade stopped containers that predate LIVE_DEV; return whether it is mounted."""
+        info = self.inspect()
+        if any(mount["Destination"] == LIVE_DEV for mount in info["Mounts"]):
+            return True
+        if info["State"]["Running"]:
+            print(
+                f"frame-arch: {self.name} predates hot-plug USB support; run 'stop {self.name}' "
+                "and enter again to upgrade it", file=sys.stderr,
+            )
+            return False
+        print(f"Upgrading {self.name} for hot-plug USB (one-time; keeps its system and home)", flush=True)
+        self.recreate_container(info, backup=self.name + "-upgrade-backup", log=self.directory / "upgrade.log")
+        return True
 
     def login_shell(self):
         result = self.podman(
@@ -631,7 +670,11 @@ class Environment:
         desktop = desktop_environment()
         with self.lock():
             self.unlock(from_stdin)
+            live_dev = self.ensure_live_dev()
             self.podman("start", self.name, log=self.directory / "create.log")
+            if live_dev:
+                self.podman("exec", "--user", "0", self.name, "/bin/sh", "-c", LINK_DEV_BUS,
+                            log=self.directory / "create.log")
         arguments = ["exec", "--interactive"]
         if sys.stdin.isatty() and sys.stdout.isatty():
             arguments += ["--tty"]

@@ -146,5 +146,52 @@ class EnterArgumentTests(unittest.TestCase):
         })
 
 
+class LiveDevTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.environment = frame_arch.Environment(self.temporary.name, "test")
+        self.environment.directory.mkdir()
+        self.environment.config = {
+            "storage_driver": "overlay", "uid": 1000, "gid": 1000, "user": "u",
+            "host_home": "/home/u", "home_mode": "shared",
+        }
+
+    def test_usb_is_never_a_fixed_bind_mount(self):
+        with patch.object(self.environment, "podman") as podman:
+            self.environment.create_container()
+        arguments = podman.call_args.args
+        volumes = [arguments[i + 1] for i, a in enumerate(arguments) if a == "--volume"]
+        self.assertIn(f"/dev:{frame_arch.LIVE_DEV}:rw,rslave", volumes)
+        self.assertFalse(any("/dev/bus" in volume for volume in volumes))
+
+    def test_link_script_is_valid_shell(self):
+        subprocess.run(["sh", "-n", "-c", frame_arch.LINK_DEV_BUS], check=True)
+
+    def info(self, running, destinations):
+        return {"State": {"Running": running}, "Mounts": [{"Destination": d} for d in destinations]}
+
+    def test_current_container_is_left_alone(self):
+        with patch.object(self.environment, "inspect", return_value=self.info(True, [frame_arch.LIVE_DEV])), \
+                patch.object(self.environment, "recreate_container") as recreate:
+            self.assertTrue(self.environment.ensure_live_dev())
+        recreate.assert_not_called()
+
+    def test_stopped_old_container_is_upgraded(self):
+        info = self.info(False, ["/dev/bus/usb"])
+        with patch.object(self.environment, "inspect", return_value=info), \
+                patch.object(self.environment, "recreate_container") as recreate:
+            self.assertTrue(self.environment.ensure_live_dev())
+        recreate.assert_called_once()
+        self.assertIs(recreate.call_args.args[0], info)
+
+    def test_running_old_container_is_not_disturbed(self):
+        with patch.object(self.environment, "inspect", return_value=self.info(True, [])), \
+                patch.object(self.environment, "recreate_container") as recreate, \
+                patch("sys.stderr"):
+            self.assertFalse(self.environment.ensure_live_dev())
+        recreate.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

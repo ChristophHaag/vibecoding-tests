@@ -220,9 +220,16 @@ The script does not retain an unencrypted master key or provide password recover
 
 The container uses the host network, IPC and PID namespaces and preserved
 supplementary device groups. Rootless privileged mode exposes host devices;
-additional mounts expose GPU, USB, input and audio device directories and the
+additional mounts expose GPU, input and audio device directories and the
 Frame's video-device aliases while retaining Podman's private `/dev/pts` for
-working interactive terminals. Read-only `/sys`, `/tmp`, the whole host
+working interactive terminals. The host's whole `/dev` is also mounted live at
+`/run/frame-dev`, and every entry points `/dev/bus` at `/run/frame-dev/bus`, so
+USB devices (`/dev/bus/usb`) work whether or not a USB hub is connected, including
+hubs plugged in after the container started. Other hot-plugged nodes (e.g.
+`ttyACM0`) are reachable under `/run/frame-dev`. Containers created before this
+are upgraded automatically (commit and recreate, keeping system and home) on the
+next `enter` while stopped; a running one asks to be stopped once. Read-only
+`/sys`, `/tmp`, the whole host
 `/run/user/UID`, and the system D-Bus socket are also mounted. It discovers the current
 desktop environment locally, or from the same user's running `plasmashell` over
 SSH. Multiple Plasma sessions require running from the intended desktop terminal.
