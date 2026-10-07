@@ -193,5 +193,18 @@ class LiveDevTests(unittest.TestCase):
         recreate.assert_not_called()
 
 
+class RunLogTests(unittest.TestCase):
+    def test_failure_prints_only_this_commands_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "create.log"
+            log.write_text("old pacman output\n")
+            with patch("sys.stderr") as stderr, self.assertRaises(subprocess.CalledProcessError):
+                frame_arch.run(["sh", "-c", "echo new failure; exit 1"], log=log)
+            printed = "".join(call.args[0] for call in stderr.write.call_args_list)
+            self.assertIn("new failure", printed)
+            self.assertNotIn("old pacman output", printed)
+            self.assertIn("old pacman output", log.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -99,7 +99,9 @@ def run(command, *, env=None, log=None, **kwargs):
                 check=True, **kwargs,
             )
         except subprocess.CalledProcessError:
-            print(log.read_text(errors="replace")[-12000:], file=sys.stderr)
+            with log.open("rb") as failed:
+                failed.seek(start)
+                print(failed.read().decode(errors="replace")[-12000:], file=sys.stderr)
             raise
     with log.open("rb") as output:
         output.seek(start)
