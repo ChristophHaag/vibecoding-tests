@@ -140,6 +140,13 @@ class EnterArgumentTests(unittest.TestCase):
                     (Path(root) / name / frame_arch.MARKER).write_text("{}")
             self.assertEqual(frame_arch.list_environments(root), ["a", "b"])
 
+    def test_remote_list_leaves_stdin_for_the_command(self):
+        args = frame_arch.parse_args(["--ssh", "user@host", "list"])
+        result = subprocess.CompletedProcess([], 0, stdout="a\n")
+        with patch.object(frame_arch, "run", return_value=result) as run:
+            self.assertEqual(frame_arch.remote_list(args), ["a"])
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+
     def test_zink_is_forced_on_every_entry(self):
         self.assertEqual(frame_arch.GRAPHICS_ENV, {
             "MESA_LOADER_DRIVER_OVERRIDE": "zink", "GALLIUM_DRIVER": "zink",

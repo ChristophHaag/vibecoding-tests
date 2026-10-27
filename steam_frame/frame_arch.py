@@ -727,7 +727,8 @@ def remote_list(args):
         f'for d in {remote_root(args)}/*/; do '
         '[ -f "${d}environment.json" ] && basename "$d"; done | LC_ALL=C sort'
     )
-    result = run([*ssh_options(args), args.ssh, script], capture_output=True, text=True)
+    # Do not let ssh consume stdin meant for the following "enter" command.
+    result = run([*ssh_options(args), args.ssh, script], stdin=subprocess.DEVNULL, capture_output=True, text=True)
     return [name for name in result.stdout.split() if NAME_PATTERN.fullmatch(name)]
 
 
@@ -737,14 +738,14 @@ def remote_sync(args):
     names = " ".join(SYNC_FILES)
     if args.mode == "push":
         archive = subprocess.run(["tar", "-C", str(here), "-cf", "-", *SYNC_FILES], check=True, capture_output=True).stdout
-        run([*options, args.ssh, 'umask 077; tar -C "$HOME" -xf -'], input=archive)
+        run([*options, args.ssh, 'umask 077; tar -C "$HOME" -xf - && chmod u+x "$HOME/frame_arch.py"'], input=archive)
         print(f"pushed: {names}")
     elif args.mode == "pull":
-        archive = run([*options, args.ssh, f'cd "$HOME" && tar -cf - {names}'], capture_output=True).stdout
+        archive = run([*options, args.ssh, f'cd "$HOME" && tar -cf - {names}'], stdin=subprocess.DEVNULL, capture_output=True).stdout
         subprocess.run(["tar", "-C", str(here), "-xf", "-"], input=archive, check=True)
         print(f"pulled: {names}")
     else:
-        sums = run([*options, args.ssh, f'cd "$HOME" && sha256sum {names} 2>/dev/null || true'], capture_output=True, text=True).stdout
+        sums = run([*options, args.ssh, f'cd "$HOME" && sha256sum {names} 2>/dev/null || true'], stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout
         remote_sums = {line.split()[1]: line.split()[0] for line in sums.splitlines() if len(line.split()) == 2}
         for name in SYNC_FILES:
             local = hashlib.sha256((here / name).read_bytes()).hexdigest() if (here / name).is_file() else None
