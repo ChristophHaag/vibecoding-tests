@@ -1,0 +1,256 @@
+From d4ff835eacc43c0bf4a028cdbff2cd6a34d45eb4 Mon Sep 17 00:00:00 2001
+From: Christoph Haag <christoph.haag@collabora.com>
+Date: Tue, 27 Oct 2026 20:54:41 +0100
+Subject: [PATCH 3/4] Support Iris kernels without the decode-order patches
+
+The driver required the patches in patches/ (decode-order output via
+DISPLAY_DELAY, larger CAPTURE pools, ...). Shipping kernels such as
+SteamOS's do not have them, and vaCreateContext failed outright.
+
+Fall back gracefully when they are missing:
+
+- DISPLAY_DELAY unsupported: continue with the firmware's display-order
+  output. Pictures are still matched to surfaces by timestamp.
+- MIN_BUFFERS_FOR_CAPTURE unsupported: assume 4.
+- CAPTURE pool capped by vb2 (32): only fail below the firmware minimum.
+
+In display-order mode the firmware withholds pictures for reordering.
+The synthesized SPS has level 5.1 and no VUI, so it inferred a 16-frame
+DPB and vaSyncSurface deadlocked after a few submissions. Synthesize a
+VUI with bitstream_restriction declaring max_num_reorder_frames=0 (and
+sps_max_num_reorder_pics=0 for HEVC). This only changes output bumping,
+not reconstruction; IRIS_VAAPI_NO_VUI_REORDER=1 restores the old SPS.
+
+The firmware still withholds the last pictures of a stream until STOP.
+FFmpeg syncs them while flushing, so sync() issues a STOP/START drain
+after IRIS_VAAPI_DRAIN_MS (default 150) without progress, and finish()
+drains before waiting at context destruction. A mid-stream drain drops
+the firmware's references, so it is a last resort.
+
+Verified on the Steam Frame: FFmpeg H.264 (with/without B-frames) and
+HEVC decode is bit-exact against software; mpv (vaapi, vaapi-copy) and
+GStreamer vah264dec/vah265dec work.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/decoder.cpp  | 78 ++++++++++++++++++++++++++++++++++++++++++------
+ src/h264.cpp     | 28 ++++++++++++++++-
+ src/hevc.cpp     |  4 ++-
+ src/internal.hpp |  2 ++
+ 4 files changed, 101 insertions(+), 11 deletions(-)
+
+diff --git a/src/decoder.cpp b/src/decoder.cpp
+index aa72594..767f300 100644
+--- a/src/decoder.cpp
++++ b/src/decoder.cpp
+@@ -193,11 +193,21 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
+         v4l2_control delay{};
+         delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY;
+         delay.value = 0;
+-        checked(fd_, VIDIOC_S_CTRL, &delay,
+-                "S_CTRL DISPLAY_DELAY (Iris decode-order patch required)");
+-        delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
+-        delay.value = 1;
+-        checked(fd_, VIDIOC_S_CTRL, &delay, "S_CTRL DISPLAY_DELAY_ENABLE");
++        if (call(fd_, VIDIOC_S_CTRL, &delay) == 0) {
++            delay.id = V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE;
++            delay.value = 1;
++            checked(fd_, VIDIOC_S_CTRL, &delay, "S_CTRL DISPLAY_DELAY_ENABLE");
++        } else {
++            // Unpatched Iris: firmware returns pictures in display order and
++            // withholds some for reordering. Clients that sync in output order
++            // (FFmpeg, mpv, GStreamer) work; see sync() for the end of stream.
++            decode_order_ = false;
++            static std::once_flag warned;
++            std::call_once(warned, [] {
++                std::fprintf(stderr, "iris-vaapi: kernel lacks decode-order output "
++                                     "(DISPLAY_DELAY); using display-order output\n");
++            });
++        }
+         allocate(OUTPUT, 4, output_);
+         unsigned type = OUTPUT;
+         checked(fd_, VIDIOC_STREAMON, &type, "STREAMON OUTPUT");
+@@ -282,7 +292,10 @@ void Decoder::configure_capture() {
+           "unsupported CAPTURE layout");
+     v4l2_control minimum{};
+     minimum.id = V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
+-    checked(fd_, VIDIOC_G_CTRL, &minimum, "G_CTRL minimum capture buffers");
++    if (call(fd_, VIDIOC_G_CTRL, &minimum) < 0 || minimum.value <= 0) {
++        trace("G_CTRL MIN_BUFFERS_FOR_CAPTURE unavailable (%s); assuming 4", strerror(errno));
++        minimum.value = 4;
++    }
+     // VA clients can retain output in reference/reorder/renderer queues. Treat
+     // their pool sizes as hints: at 8K, blindly reserving 32+ buffers can exhaust
+     // Iris's IOVA space before STREAMON allocates the internal buffers.
+@@ -291,9 +304,13 @@ void Decoder::configure_capture() {
+     trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
+           preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+     allocate(CAPTURE, count, capture_);
+-    check(capture_.size() >= count,
++    // Without the capture-pool kernel patch vb2 caps the pool at 32; that is
++    // enough for FFmpeg/mpv, so only fail below the firmware minimum.
++    check(capture_.size() >= unsigned(minimum.value),
+           "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
+           VA_STATUS_ERROR_ALLOCATION_FAILED);
++    if (capture_.size() < count)
++        trace("CAPTURE pool limited to %zu of %u buffers by the kernel", capture_.size(), count);
+     for (auto &m : capture_) {
+         m->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
+         m->storage_height = fmt.fmt.pix_mp.height;
+@@ -510,6 +527,26 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
+         }
+     }
+ }
++void Decoder::drain() {
++    // Flush pictures the firmware withholds for display-order reordering,
++    // then resume so the same session can keep decoding (e.g. after a seek
++    // or when the client's reorder delay is shorter than the firmware's).
++    trace("drain: pending=%zu", pending_.size());
++    v4l2_decoder_cmd cmd{};
++    cmd.cmd = V4L2_DEC_CMD_STOP;
++    checked(fd_, VIDIOC_DECODER_CMD, &cmd, "DECODER_CMD STOP");
++    auto start = std::chrono::steady_clock::now();
++    while (!last_) {
++        check(!expired(start), "drain timeout", VA_STATUS_ERROR_TIMEDOUT);
++        pump(20);
++    }
++    cmd = {};
++    cmd.cmd = V4L2_DEC_CMD_START;
++    checked(fd_, VIDIOC_DECODER_CMD, &cmd, "DECODER_CMD START");
++    last_ = false;
++    requeue();
++    trace("drain done: pending=%zu", pending_.size());
++}
+ void Decoder::refresh() {
+     std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+     if (lock.owns_lock() && failure_ == VA_STATUS_SUCCESS)
+@@ -520,6 +557,14 @@ void Decoder::finish() {
+     if (failure_ != VA_STATUS_SUCCESS)
+         return;
+     auto start = std::chrono::steady_clock::now();
++    if (!decode_order_ && !pending_.empty() && capture_on_ && !last_) {
++        try {
++            drain();
++        } catch (const Error &e) {
++            trace("drain at context destruction failed: %s", e.what());
++            return;
++        }
++    }
+     while (!pending_.empty()) {
+         check(!expired(start), "pending pictures at context destruction", VA_STATUS_ERROR_TIMEDOUT);
+         pump(20);
+@@ -529,6 +574,9 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
+     std::unique_lock<std::mutex> lock(mutex_);
+     pump(0);
+     auto start = std::chrono::steady_clock::now();
++    auto progress = start;
++    size_t pending_count = pending_.size();
++    const auto drain_after = std::chrono::milliseconds(env_ms("IRIS_VAAPI_DRAIN_MS", 150));
+     while (surface->pending) {
+         if (expired(start)) {
+             unsigned queued = 0, retained = 0;
+@@ -542,13 +590,25 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
+             throw Error(VA_STATUS_ERROR_TIMEDOUT, "surface sync timeout");
+         }
+         // Decode-order output makes each submitted picture independently
+-        // synchronizable. Never issue STOP based on an idle-time heuristic:
+-        // vaSyncSurface is not an end-of-stream notification.
++        // synchronizable. Never issue STOP based on an idle-time heuristic
++        // there: vaSyncSurface is not an end-of-stream notification.
+         lock.unlock();
+         pollfd p{fd_, POLLIN | POLLPRI, 0};
+         poll(&p, 1, 10);
+         lock.lock();
+         pump(0);
++        if (pending_.size() != pending_count) {
++            pending_count = pending_.size();
++            progress = std::chrono::steady_clock::now();
++        } else if (surface->pending && !decode_order_ && capture_on_ && !last_ &&
++                   std::chrono::steady_clock::now() - progress > drain_after) {
++            // Display-order kernels withhold the last pictures of a stream
++            // until STOP. FFmpeg syncs them when flushing at end of stream, so
++            // drain after a stall. Mid-stream this drops firmware references.
++            drain();
++            progress = std::chrono::steady_clock::now();
++            pending_count = pending_.size();
++        }
+         check(!last_ || !surface->pending, "surface missing at LAST",
+               VA_STATUS_ERROR_DECODING_ERROR);
+     }
+diff --git a/src/h264.cpp b/src/h264.cpp
+index 53eb758..3f7f221 100644
+--- a/src/h264.cpp
++++ b/src/h264.cpp
+@@ -233,7 +233,33 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &pic, H264S
+         sps.bit(s.mb_adaptive_frame_field_flag);
+     sps.bit(s.direct_8x8_inference_flag);
+     sps.bit(0); // VA owns presentation cropping; coded pixels are retained.
+-    sps.bit(0); // VUI is absent from VA parameters; use the standard inferred DPB limit.
++    if (env_enabled("IRIS_VAAPI_NO_VUI_REORDER")) {
++        sps.bit(0); // VUI is absent from VA parameters; use the standard inferred DPB limit.
++    } else {
++        // Kernels without the decode-order patch return pictures in display
++        // order and, without VUI, withhold up to the level's full DPB (16
++        // frames at level 5.1) before bumping, which deadlocks clients whose
++        // own reorder window is smaller. Declaring zero reordering makes the
++        // firmware release pictures early (B-frame streams still lag by about
++        // two pictures). Output bumping only; reconstruction is unaffected.
++        sps.bit(1); // vui_parameters_present_flag
++        sps.bit(0); // aspect_ratio_info_present_flag
++        sps.bit(0); // overscan_info_present_flag
++        sps.bit(0); // video_signal_type_present_flag
++        sps.bit(0); // chroma_loc_info_present_flag
++        sps.bit(0); // timing_info_present_flag
++        sps.bit(0); // nal_hrd_parameters_present_flag
++        sps.bit(0); // vcl_hrd_parameters_present_flag
++        sps.bit(0); // pic_struct_present_flag
++        sps.bit(1); // bitstream_restriction_flag
++        sps.bit(1); // motion_vectors_over_pic_boundaries_flag
++        sps.ue(2);  // max_bytes_per_pic_denom
++        sps.ue(1);  // max_bits_per_mb_denom
++        sps.ue(15); // log2_max_mv_length_horizontal
++        sps.ue(15); // log2_max_mv_length_vertical
++        sps.ue(0);  // max_num_reorder_frames
++        sps.ue(std::max(1u, unsigned(p.num_ref_frames))); // max_dec_frame_buffering
++    }
+     std::vector<uint8_t> new_sps;
+     sps.nal(new_sps, 0x67);
+     if (new_sps != state.sps) {
+diff --git a/src/hevc.cpp b/src/hevc.cpp
+index ece48bd..9672855 100644
+--- a/src/hevc.cpp
++++ b/src/hevc.cpp
+@@ -148,7 +148,9 @@ void ptl(Bits &b, unsigned profile) {
+ void ordering(Bits &b, const VAPictureParameterBufferHEVC &p) {
+     b.bit(0);
+     b.ue(p.sps_max_dec_pic_buffering_minus1);
+-    b.ue(p.sps_max_dec_pic_buffering_minus1);
++    // See the H.264 VUI note: zero reordering makes firmware without the
++    // decode-order patch release pictures early.
++    b.ue(env_enabled("IRIS_VAAPI_NO_VUI_REORDER") ? p.sps_max_dec_pic_buffering_minus1 : 0);
+     b.ue(0);
+ }
+ void scaling_list(Bits &b, const uint8_t *values, unsigned side, unsigned dc, bool large) {
+diff --git a/src/internal.hpp b/src/internal.hpp
+index 25b187a..961a6ae 100644
+--- a/src/internal.hpp
++++ b/src/internal.hpp
+@@ -232,6 +232,7 @@ struct SessionLock {
+ class Decoder {
+     int fd_ = -1;
+     std::shared_ptr<SessionLock> session_lock_;
++    bool decode_order_ = true;
+     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
+     FILE *dump_ = nullptr;
+     std::mutex mutex_;
+@@ -249,6 +250,7 @@ class Decoder {
+     void requeue();
+     void recover_picture(uint64_t token);
+     void fail(VAStatus status);
++    void drain();
+ 
+   public:
+     Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
+-- 
+2.56.0
+

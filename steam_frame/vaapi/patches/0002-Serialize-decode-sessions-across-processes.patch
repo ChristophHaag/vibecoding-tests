@@ -1,0 +1,205 @@
+From bfab35a17c44cf600278bae657254f9a89553726 Mon Sep 17 00:00:00 2001
+From: Christoph Haag <christoph.haag@collabora.com>
+Date: Tue, 27 Oct 2026 20:54:39 +0100
+Subject: [PATCH 2/4] Serialize decode sessions across processes
+
+On the Steam Frame, parallel Iris decode sessions or sessions that are
+torn down and recreated in quick succession cause SMMU faults and kernel
+oopses (SteamOS issue #2902). Browsers and players routinely open
+several decoders (preload, tabs, seeking), so this must be prevented in
+the driver.
+
+Take an exclusive flock on $XDG_RUNTIME_DIR/iris-vaapi-session.lock in
+vaCreateContext for decode contexts. If it cannot be acquired within
+IRIS_VAAPI_SESSION_WAIT_MS (default 1000), fail with
+VA_STATUS_ERROR_HW_BUSY so the client falls back to software decoding
+instead of crashing the firmware. The lock is shared with the Decoder
+and held until its V4L2 session is closed (also on failure).
+
+The releasing holder records its CLOCK_MONOTONIC close time in the lock
+file; the next holder waits until IRIS_VAAPI_SESSION_COOLDOWN_MS
+(default 500) have passed. IRIS_VAAPI_NO_SESSION_LOCK=1 disables both.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/backend.cpp  | 10 ++++---
+ src/decoder.cpp  | 70 ++++++++++++++++++++++++++++++++++++++++++++++--
+ src/internal.hpp | 15 ++++++++++-
+ 3 files changed, 89 insertions(+), 6 deletions(-)
+
+diff --git a/src/backend.cpp b/src/backend.cpp
+index f1ef2f7..4950a6e 100644
+--- a/src/backend.cpp
++++ b/src/backend.cpp
+@@ -614,7 +614,9 @@ API(
+         check(w <= 3840 && h <= 2160 && !(w & 1) && !(h & 1), "unsupported encoder dimensions",
+               VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
+     for (int i = 0; i < count; ++i) surface(d, targets[i]); c->width = w; c->height = h;
+-    c->internal_profile = c->profile; c->decode_surfaces = std::max(0, count); if (processing) {
++    c->internal_profile = c->profile; c->decode_surfaces = std::max(0, count);
++    if (c->entrypoint == VAEntrypointVLD) c->session_lock = std::make_shared<SessionLock>();
++    if (processing) {
+         check(ctx->drm_state, "VPP requires a DRM display", VA_STATUS_ERROR_INVALID_DISPLAY);
+         c->vpp = std::make_unique<Vpp>(static_cast<drm_state *>(ctx->drm_state)->fd);
+     } *result = d.next_id++;
+@@ -705,8 +707,10 @@ API(
+             s->fourcc == VA_FOURCC_NV12 ? VA_RT_FORMAT_YUV420 : VA_RT_FORMAT_YUV420_10;
+         int render_fd = ctx->drm_state ? static_cast<drm_state *>(ctx->drm_state)->fd : -1;
+         c->decoder = std::make_shared<Decoder>(d.device, c->width, c->height, c->decode_surfaces,
+-                                               c->internal_profile, rt_format, render_fd);
+-    } if (s->pending || (s->encode_task && s->encode_task->pending)) synchronize(d, s);
++                                               c->internal_profile, rt_format, render_fd,
++                                               c->session_lock);
++    }
++    if (s->pending || (s->encode_task && s->encode_task->pending)) synchronize(d, s);
+     check(!s->derived_images, "surface has derived images", VA_STATUS_ERROR_SURFACE_BUSY);
+     if (c->entrypoint == VAEntrypointEncSlice) {
+         synchronize(d, s);
+diff --git a/src/decoder.cpp b/src/decoder.cpp
+index 1b13105..aa72594 100644
+--- a/src/decoder.cpp
++++ b/src/decoder.cpp
+@@ -7,6 +7,8 @@
+ #include <unistd.h>
+ #include <poll.h>
+ #include <glob.h>
++#include <sys/file.h>
++#include <ctime>
+ #include <cerrno>
+ 
+ #ifndef V4L2_PIX_FMT_AV1
+@@ -42,7 +44,68 @@ struct QueueBuffer {
+ bool expired(std::chrono::steady_clock::time_point start) {
+     return std::chrono::steady_clock::now() - start > std::chrono::seconds(5);
+ }
++// Iris firmware on the Steam Frame (upstream-derived kernel without the
++// 6.19+ STOP/teardown fixes) faults when decode sessions run in parallel or
++// are destroyed/recreated in quick succession (SteamOS#2902). Serialize
++// sessions across processes with a lock file and enforce a cooldown between
++// them. Failing vaCreateContext lets clients fall back to software decoding
++// instead of crashing the firmware.
++std::string session_lock_path() {
++    const char *dir = std::getenv("XDG_RUNTIME_DIR");
++    return std::string(dir && *dir ? dir : "/tmp") + "/iris-vaapi-session.lock";
++}
++int64_t monotonic_ms() {
++    timespec ts{};
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return int64_t(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
++}
++long env_ms(const char *name, long fallback) {
++    const char *v = std::getenv(name);
++    return v && *v ? std::strtol(v, nullptr, 10) : fallback;
++}
+ } // namespace
++SessionLock::SessionLock() {
++    if (env_enabled("IRIS_VAAPI_NO_SESSION_LOCK"))
++        return;
++    fd = open(session_lock_path().c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
++    if (fd < 0)
++        return; // Best effort.
++    long wait_ms = env_ms("IRIS_VAAPI_SESSION_WAIT_MS", 1000);
++    int64_t start = monotonic_ms();
++    while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
++        if (errno != EWOULDBLOCK && errno != EINTR) {
++            close(fd);
++            fd = -1;
++            return;
++        }
++        if (monotonic_ms() - start > wait_ms) {
++            close(fd);
++            fd = -1;
++            throw Error(VA_STATUS_ERROR_HW_BUSY, "another Iris decode session is active");
++        }
++        usleep(20000);
++    }
++    // The previous holder stored the CLOCK_MONOTONIC time it closed its session.
++    char buf[32] = {};
++    int64_t last = 0;
++    if (pread(fd, buf, sizeof(buf) - 1, 0) > 0)
++        last = std::strtoll(buf, nullptr, 10);
++    int64_t cooldown = env_ms("IRIS_VAAPI_SESSION_COOLDOWN_MS", 500);
++    int64_t remaining = last + cooldown - monotonic_ms();
++    if (last > 0 && remaining > 0 && remaining <= cooldown)
++        usleep(useconds_t(remaining) * 1000);
++}
++SessionLock::~SessionLock() {
++    if (fd < 0)
++        return;
++    char buf[32];
++    int n = std::snprintf(buf, sizeof(buf), "%lld\n", (long long)monotonic_ms());
++    if (ftruncate(fd, 0) == 0 && pwrite(fd, buf, size_t(n), 0) < 0) {
++        // Best effort; the cooldown simply does not apply then.
++    }
++    flock(fd, LOCK_UN);
++    close(fd);
++}
+ Memory::~Memory() {
+     // Release device imports while their backing storage is still alive.
+     vpp_registration.reset();
+@@ -102,8 +165,10 @@ std::string find_device(bool &av1) {
+     throw Error(VA_STATUS_ERROR_OPERATION_FAILED, "no Iris stateful H264 decoder found");
+ }
+ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
+-                 VAProfile profile, unsigned rt_format, int render_fd)
+-    : render_fd_(render_fd), width_(width), height_(height),
++                 VAProfile profile, unsigned rt_format, int render_fd,
++                 std::shared_ptr<SessionLock> session_lock)
++    : session_lock_(session_lock ? std::move(session_lock) : std::make_shared<SessionLock>()),
++      render_fd_(render_fd), width_(width), height_(height),
+       preferred_pool_size_(std::min(64u, std::max(32u, surfaces + 4))),
+       fourcc_(rt_format == VA_RT_FORMAT_YUV420_10 ? VA_FOURCC_P010 : VA_FOURCC_NV12),
+       copier_(render_fd) {
+@@ -164,6 +229,7 @@ void Decoder::fail(VAStatus status) {
+         close(fd_);
+         fd_ = -1;
+     }
++    session_lock_.reset();
+     output_on_ = capture_on_ = source_change_ = false;
+     for (auto &[token, surface] : pending_) {
+         surface->status = status;
+diff --git a/src/internal.hpp b/src/internal.hpp
+index da8471d..25b187a 100644
+--- a/src/internal.hpp
++++ b/src/internal.hpp
+@@ -219,8 +219,19 @@ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t b
+           VA_STATUS_ERROR_ALLOCATION_FAILED);
+     return std::min(std::max(preferred, minimum), limit);
+ }
++// Cross-process serialization of Iris decode sessions (see decoder.cpp).
++// Acquired at vaCreateContext so clients can fall back to software decoding;
++// shared with the Decoder so it is held until the V4L2 session is closed.
++struct SessionLock {
++    int fd = -1;
++    SessionLock();
++    ~SessionLock();
++    SessionLock(const SessionLock &) = delete;
++    SessionLock &operator=(const SessionLock &) = delete;
++};
+ class Decoder {
+     int fd_ = -1;
++    std::shared_ptr<SessionLock> session_lock_;
+     int render_fd_; // Borrowed from the VA display, which outlives the decoder.
+     FILE *dump_ = nullptr;
+     std::mutex mutex_;
+@@ -241,7 +252,8 @@ class Decoder {
+ 
+   public:
+     Decoder(const std::string &device, unsigned width, unsigned height, unsigned surfaces,
+-            VAProfile profile, unsigned rt_format, int render_fd);
++            VAProfile profile, unsigned rt_format, int render_fd,
++            std::shared_ptr<SessionLock> session_lock = nullptr);
+     ~Decoder();
+     void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface);
+     void sync(const std::shared_ptr<Surface> &surface);
+@@ -331,6 +343,7 @@ struct Context {
+     VAEntrypoint entrypoint = VAEntrypointVLD;
+     unsigned width, height;
+     std::shared_ptr<Decoder> decoder;
++    std::shared_ptr<SessionLock> session_lock;
+     std::shared_ptr<Encoder> encoder;
+     std::unique_ptr<Vpp> vpp;
+     std::vector<VppPicture> vpp_pictures;
+-- 
+2.56.0
+

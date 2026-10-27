@@ -8,14 +8,15 @@ the host.
 
 | Path | Host (SteamOS) | Arch env | Why |
 |---|---|---|---|
-| VA-API | no | no | No VA driver exists for Adreno/msm; libva has nothing to load |
+| VA-API | no | yes, with patched [qcom-va-driver](vaapi/README.md) | No VA driver ships for Adreno/msm; the patched Radxa driver adds H.264/HEVC decode on Iris |
 | Vulkan Video | no | no | Turnip exposes no `VK_KHR_video_*` and no video queues |
 | zink VA-API (on Vulkan Video) | no | no | Needs Mesa 27.0 *and* Vulkan Video in the driver; neither is present |
 | V4L2 stateful M2M (`iris`) | yes | yes | The real hardware codec; decode works, encode crashed the firmware |
 
 The only hardware video path is the Qualcomm **Iris** VPU via V4L2
 memory-to-memory (stateful) devices. Anything that only knows VA-API (most
-desktop Linux apps, stock Chromium) decodes in software.
+desktop Linux apps, stock Chromium) decodes in software, unless the patched
+VA-API driver from [vaapi/](vaapi/README.md) is installed in the env.
 
 ## Hardware and devices
 
@@ -171,7 +172,52 @@ None report testing on SM8650 / the Frame or on Valve's forked driver.
 | [Sky1-Linux/libva-v4l2-stateful](https://github.com/Sky1-Linux/libva-v4l2-stateful) | Generic stateful, aimed at Firefox/Chromium. |
 | [mxsrc/libva-v4l2](https://github.com/mxsrc/libva-v4l2), [bootlin/libva-v4l2-request](https://github.com/bootlin/libva-v4l2-request) | Stateless (Request API) only. |
 
-The obvious next experiment is building `qcom-va-driver` in an env and
-running `vainfo` plus a short H.264 decode with hard-kill timeouts. VA-API
-apps also need `LIBVA_DRIVER_NAME` set to the backend's name since libva
-cannot map `msm` to it automatically.
+Both Iris projects (Radxa and sm8750-video-accel, which packages the Radxa
+driver) depend on Radxa's kernel patch for decode-order output
+(`V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY`). Neither SteamOS nor mainline Iris
+has it, so neither works unmodified on the Frame.
+
+## Trial: patched qcom-va-driver in an Arch env
+
+Result: **VA-API hardware decode works in the env for H.264 and HEVC** with
+four patches on top of upstream `51df9a5`. Build, install, uninstall and usage
+instructions are in [vaapi/README.md](vaapi/README.md); the patches are in
+`vaapi/patches/`, and the patched tree is the `vaapi/qcom-va-driver` submodule.
+The host is unchanged, and the driver is not installed by default.
+
+| Client | Result |
+|---|---|
+| FFmpeg `-hwaccel vaapi` | bit-exact vs. software (H.264 with/without B-frames, HEVC, up to 1080p) |
+| mpv `--hwdec=vaapi`/`vaapi-copy` | works, zero-copy on zink EGL and Vulkan |
+| GStreamer `vah264dec`/`vah265dec` | works with `GST_VA_ALL_DRIVERS=1` |
+| Chromium 156 | H.264 and HEVC at full rate, seeking OK; colour matrix wrong (below) |
+
+What had to change (details in `vaapi/README.md`):
+
+- **Hide crashing features:** VP9 and encode are no longer advertised
+  (opt-in variables exist). Apps pick HW decode from the advertised profiles.
+- **One session at a time:** a cross-process `flock` serialises sessions,
+  with a short cooldown ([ValveSoftware/SteamOS#2902](https://github.com/ValveSoftware/SteamOS/issues/2902)). If the lock is busy, `vaCreateContext`
+  returns `HW_BUSY` and the client falls back to software.
+- **Display-order firmware:**
+  - Missing controls are optional, and CAPTURE buffers are capped to the
+    vb2 limit.
+  - A zero-reorder VUI is injected into the SPS the driver synthesises.
+    Without it the firmware held 16 pictures and syncs deadlocked.
+  - A STOP/START drain is a last resort only, at end of stream. A
+    mid-GOP drain destroys references and every later picture comes back as
+    an error buffer.
+- **Chromium:** never calls `vaSyncSurface`, and upstream finished every
+  picture in `vaEndPicture`. On this kernel that meant one drain per frame,
+  so all frames came out gray.
+  - Now `vaEndPicture` only waits until the bitstream is consumed, and
+    late pictures are copied in subsequent calls.
+  - Surfaces reused while still withheld (after seeks) are detached instead
+    of synced.
+
+Open issue, deferred: Chromium's HW frames on zink are colour-converted as
+if BT.601, even for BT.709-tagged streams (bars: green 14/222/4 HW vs 0/189/0
+SW). Untagged clips are also ~16 levels off. The decoded pixels are correct
+(FFmpeg is bit-exact; grey/black/white match), so the suspect is Chromium's
+NV12 dmabuf import on zink (`EGL_YUV_COLOR_SPACE_HINT_EXT`). Next step: try
+`--use-angle=vulkan` and compare with mpv on the same clip.
