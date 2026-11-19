@@ -13,20 +13,20 @@
 # Exit non-zero if FOCUSED is not reached within 90 s.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+source "$ROOT/scripts/lib.sh"
 LOG="${1:-/tmp/playground.log}"
 : > "$LOG"
 
 export PGQ="${PLAYGROUND_NO_QUAD:-1}" PGMS="${PLAYGROUND_FRAME_MS:-50}"
 # Only one instance can hold the session; kill stale ones first (the comm
 # name is truncated to 15 chars so -x cannot match "openxr-playground").
-pkill -f "openxr-simple-playground/build/openxr-playgroun[d]" 2>/dev/null || true
-pkill -f "pg-stdin-holde[r]" 2>/dev/null || true
-sleep 1
+stop_procs 3 -f "openxr-simple-playground/build/openxr-playgroun[d]"
+stop_procs 1 -f "pg-stdin-holde[r]"
 setsid -f bash -c 'exec -a pg-stdin-holder sleep infinity | PLAYGROUND_NO_QUAD="${PGQ:-1}" PLAYGROUND_FRAME_MS="${PGMS:-50}" stdbuf -oL -eL "$0" >"$1" 2>&1' \
 	"$ROOT/openxr-simple-playground/build/openxr-playground" "$LOG" \
 	< /dev/null > /dev/null 2>&1
 
-for _ in $(seq 1 450); do
+for _ in $(seq 1 900); do
 	if grep -q "state changed from 4 to 5" "$LOG" 2>/dev/null; then
 		echo "playground FOCUSED (log: $LOG)"
 		exit 0
@@ -35,7 +35,7 @@ for _ in $(seq 1 450); do
 		echo "playground-up: xrEndFrame failed (log: $LOG)" >&2
 		exit 1
 	fi
-	sleep 0.2
+	sleep 0.1
 done
 echo "playground-up: timed out waiting for FOCUSED (log: $LOG)" >&2
 tail -5 "$LOG" >&2 || true

@@ -67,8 +67,8 @@ pipelines. They detach everything into its own session (`setsid`), wait on
 readiness with bounded timeouts, and fail loudly:
 
 ```sh
-bash scripts/service-down.sh                        # stop everything (safe when idle)
-bash scripts/service-up.sh [/tmp/monado.log]        # start service, wait for port 4242
+bash scripts/service-down.sh                        # stop service + test apps (polls; ~0.5 s idle, ~1 s busy)
+bash scripts/service-up.sh [/tmp/monado.log]        # start service, wait for port 4242 + IPC socket (~0.3 s)
 bash scripts/hello-up.sh [/tmp/hello.log]           # start hello_xr, wait for swapchains
 bash scripts/playground-up.sh [/tmp/playground.log] # start playground, wait for FOCUSED
 bash scripts/capture-heavy-warp.sh 0 0.03 6 0.4 /tmp/ab 25  # head-motion burst + settled fresh ref
@@ -77,8 +77,15 @@ python3 scripts/analyze-warp.py warped.png fresh.png --crop x,y,w,h  # FFT-align
 
 - Always `service-down` first: a previous service can linger in teardown
   while still holding port 4242, and the next instance then dies with
-  `ERROR [setup_accept_fd] bind: -1`. The script SIGTERMs, escalates to
-  SIGKILL, removes `/run/user/1000/monado.pid`, and reports leftovers.
+  `ERROR [setup_accept_fd] bind: -1`. The script SIGTERMs, polls until the
+  processes are gone (escalating to SIGKILL after a timeout), then removes
+  `$XDG_RUNTIME_DIR/monado.pid` and the `monado_comp_ipc` socket (this
+  build has no libbsd, so a stale socket would make the next bind fail),
+  and reports leftovers. `service-up` already runs `service-down` itself.
+- `service-up` inherits the environment (e.g. `XDG_DATA_HOME`) and honours
+  `P_OVERRIDE_ACTIVE_CONFIG` (default `remote`). It fails fast if the
+  service exits during startup. Shared helpers (`wait_gone`, `stop_procs`,
+  socket/pid paths) are in `scripts/lib.sh`.
 - `pkill -x openxr-playground` does NOT work (comm truncates to 15 chars);
   the script matches the build-tree path instead. Same for any `pgrep -c`
   singularity check — match the path, not the short name.
@@ -111,6 +118,12 @@ redirect app stdin from `/dev/null`.
 (sleep infinity) | stdbuf -oL -eL hello_xr -G Vulkan2
 (sleep infinity) | openxr-simple-playground/build/openxr-playground
 ```
+
+`lovr` (`/usr/bin/lovr`, 0.19 AppImage) is useful for extension tests
+(it enables e.g. `XR_EXT_render_model`). For bounded runs, launch it
+synchronously with a finite stdin holder and `timeout`, e.g.
+`(sleep 30) | timeout 40 stdbuf -oL -eL lovr <project> > /tmp/lovr.log 2>&1`.
+`service-down` also stops it.
 
 Useful readiness checks:
 
