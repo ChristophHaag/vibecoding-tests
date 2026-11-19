@@ -1,41 +1,45 @@
 # VA-API on the Steam Frame: patched qcom-va-driver
 
-Hardware video decode for VA-API applications (FFmpeg, mpv, GStreamer,
-Chromium) on the Steam Frame, built inside an Arch ARM64 env. It is
-[radxa-pkg/qcom-va-driver](https://github.com/radxa-pkg/qcom-va-driver),
-a VA-API backend for the Qualcomm Iris V4L2 stateful codec, plus four patches
-that make it work on SteamOS's kernel, which lacks the upstream driver's
-kernel patches, and that avoid known firmware crashes. Background on why
-there is no VA-API otherwise: [../VIDEO_DECODE.md](../VIDEO_DECODE.md).
+Hardware video decode and encode for VA-API applications (FFmpeg, mpv,
+GStreamer, Chromium) on the Steam Frame, built inside an Arch ARM64 env. It
+is [radxa-pkg/qcom-va-driver](https://github.com/radxa-pkg/qcom-va-driver),
+a VA-API backend for the Qualcomm Iris V4L2 stateful codec, plus three
+patches that make it work on SteamOS's upstream 7.2 Iris kernel, which lacks
+the upstream driver's out-of-tree decode-order kernel patches. Background on
+why there is no VA-API otherwise: [../VIDEO_DECODE.md](../VIDEO_DECODE.md).
 
-Status as of 2026-10-27, SteamOS kernel 6.18 (`linux-618-deckard`), Arch env
-with Mesa 26.2 (zink), libva 2.24, FFmpeg 9.0, mpv 0.41, GStreamer 1.28,
-Chromium 156.
+Status as of 2026-11-19 on SteamOS 0.5.10 (`linux-72-deckard`, upstream
+`qcom-iris`), Arch env with Mesa 26.3.1 (zink), libva 2.24.1, FFmpeg 9.0.2,
+mpv 0.42, GStreamer 1.28.9, Chromium 157.
 
 | What | Result |
 |---|---|
-| `vainfo` | H.264 CB/Main/High and HEVC Main/Main10 decode (VP9, encode hidden; AV1 not in this decoder) |
-| FFmpeg `-hwaccel vaapi` | bit-exact vs. software for H.264 (with/without B-frames) and HEVC, 720p and 1080p |
-| mpv `--hwdec=vaapi` / `vaapi-copy` | works, zero-copy on EGL (zink) and Vulkan/libplacebo; ~0.5 s vs 1.6 s CPU for 4 s of 1080p |
-| GStreamer `vah264dec` / `vah265dec` | works (needs `GST_VA_ALL_DRIVERS=1`); 1080p at ~300 fps |
-| Chromium | H.264 and HEVC at full rate, seeking OK; colours slightly off (see Caveats) |
-| Second decoder at the same time | falls back to software by design (session lock) |
+| `vainfo` | H.264 CB/Main/High, HEVC Main/Main10, VP9 Profile 0/2, and AV1 Profile 0 decode; H.264 and HEVC encode |
+| FFmpeg `-hwaccel vaapi` | bit-exact vs. software for H.264 (with B-frames), HEVC, VP9 (3× consecutive), and AV1 (720p); 3× parallel decode (H.264 + HEVC + AV1) clean |
+| FFmpeg `h264_vaapi` / `hevc_vaapi` | works (720p, 60/60 valid frames) |
+| mpv `--hwdec=vaapi-copy` | works for H.264, HEVC, VP9, and AV1 (`--hwdec=vaapi` zero-copy on EGL/Vulkan also verified on 6.18) |
+| GStreamer `va*dec` | `vah264dec`, `vah265dec`, `vavp9dec`, `vaav1dec` all work (need `GST_VA_ALL_DRIVERS=1`) |
+| Chromium 157 | H.264, HEVC, VP9, and AV1 all hardware-decoded via Iris VA-API at full rate (4 sessions, 240/240 frames, 0 damaged); BT.709 colours match software (±1) |
 
 ## Layout
 
 - `qcom-va-driver/`: git submodule. Branch `steam-frame` = upstream
-  `51df9a5` plus the four patch commits. The commits exist only in this
+  `0980a1d` plus the three patch commits. The commits exist only in this
   local checkout until they are pushed to a fork; the submodule URL points to
   upstream.
-- `patches/`: the same four commits as `git format-patch` files. Use these
+- `patches/`: the same three commits as `git format-patch` files. Use these
   to reproduce on a fresh upstream clone.
 
 | Patch | Why |
 |---|---|
-| 0001 Hide codecs and the encoder that crash Steam Frame firmware | VP9 second session ([ValveSoftware/SteamOS#2865](https://github.com/ValveSoftware/SteamOS/issues/2865)) and encode crash the firmware; apps choose HW decode from the advertised profiles |
-| 0002 Serialize decode sessions across processes | parallel/rapid sessions cause SMMU faults and oopses ([ValveSoftware/SteamOS#2902](https://github.com/ValveSoftware/SteamOS/issues/2902)); a busy lock makes clients fall back to software |
-| 0003 Support Iris kernels without the decode-order patches | SteamOS has no `DISPLAY_DELAY`, no `MIN_BUFFERS_FOR_CAPTURE`, and vb2 caps CAPTURE at 32; the firmware outputs in display order |
-| 0004 Keep Chromium off the drain path on display-order kernels | Chromium never calls `vaSyncSurface`; without this every picture after the first became a gray error frame |
+| 0001 Support Iris kernels without the decode-order patches | Mainline Iris in SteamOS 7.2 has no `DISPLAY_DELAY` and vb2 caps CAPTURE at 32; the firmware outputs in display order |
+| 0002 Keep Chromium off the drain path on display-order kernels | Chromium never calls `vaSyncSurface`; without this every picture after the first became a gray error frame |
+| 0003 encoder: allow CAPTURE S_PARM EINVAL on mainline Iris | Mainline `qcom-iris` 7.2 accepts encoder `VIDIOC_S_PARM` on `OUTPUT_MPLANE` and returns `EINVAL` on `CAPTURE_MPLANE` |
+
+(On SteamOS 0.4.5 / `linux-618-deckard`, two additional workaround patches
+hid VP9/encode and serialized decode sessions across processes to avoid
+firmware crashes in Valve's old `vcodec/iris` fork. Those workarounds were
+removed after SteamOS 0.5.10 switched to upstream `qcom-iris`.)
 
 ## Build and test inside the env
 
@@ -63,7 +67,7 @@ git clone https://github.com/radxa-pkg/qcom-va-driver ~/src/qcom-va-driver
 ```
 
 ```sh
-git -C ~/src/qcom-va-driver checkout -b steam-frame 51df9a5
+git -C ~/src/qcom-va-driver checkout -b steam-frame 0980a1d
 ```
 
 ```sh
@@ -81,12 +85,17 @@ meson setup ~/src/qcom-va-driver/build ~/src/qcom-va-driver --prefix=/usr --buil
 meson compile -C ~/src/qcom-va-driver/build
 ```
 
-Try it without installing. The build directory only has
-`v4l2_drv_video.so`, so name it explicitly. The installed `msm_drv_video.so`
-symlink makes this unnecessary later:
+Use it directly from the build directory without installing system-wide.
+Adding an `msm_drv_video.so` symlink in the build directory lets libva
+auto-select it with only `LIBVA_DRIVERS_PATH` (no `LIBVA_DRIVER_NAME`
+needed):
 
 ```sh
-LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build LIBVA_DRIVER_NAME=v4l2 vainfo
+ln -sf qcom_drv_video.so ~/src/qcom-va-driver/build/msm_drv_video.so
+```
+
+```sh
+LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build vainfo
 ```
 
 Short decode test with a hard-kill timeout. Always use `timeout -s KILL` for
@@ -99,7 +108,7 @@ ffmpeg -v error -f lavfi -i testsrc2=s=1920x1080:r=30:d=4 -c:v libx264 -bf 2 -pi
 ```
 
 ```sh
-LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build LIBVA_DRIVER_NAME=v4l2 timeout -s KILL 20 ffmpeg -y -v error -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -i /tmp/test.mp4 -f framemd5 /tmp/hw.md5
+LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build timeout -s KILL 20 ffmpeg -y -v error -hwaccel vaapi -hwaccel_device /dev/dri/renderD128 -i /tmp/test.mp4 -f framemd5 /tmp/hw.md5
 ```
 
 ```sh
@@ -116,32 +125,29 @@ Afterwards check the kernel log for new `qcom-iris` errors (works without root):
 dmesg | grep -i -E 'iris|smmu' | tail
 ```
 
-## Install and uninstall
+## Optional: system-wide install and uninstall
 
-Install system-wide in the env. This writes `/usr/lib/dri/v4l2_drv_video.so`,
-the `/usr/lib/dri/msm_drv_video.so` symlink, and README/LICENSE under
-`/usr/share`. After that, VA-API applications use it without any environment
-variables.
+Prefer keeping the driver in `~/src/qcom-va-driver/build` and setting
+`LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build` (above). If you do want
+to install it system-wide in the env (writes `/usr/lib/dri/qcom_drv_video.so`,
+`/usr/lib/dri/msm_drv_video.so`, `/usr/lib/dri/v4l2_drv_video.so`, and
+README/LICENSE under `/usr/share`), stage to `/tmp` first so `meson install`
+does not need container-root write access to `~/src`:
 
 ```sh
-sudo meson install -C ~/src/qcom-va-driver/build
+DESTDIR=/tmp/qcom-va-stage meson install --no-rebuild -C ~/src/qcom-va-driver/build
+sudo cp -a /tmp/qcom-va-stage/. /
+rm -rf /tmp/qcom-va-stage
 ```
 
 ```sh
 vainfo
 ```
 
-Uninstall. `meson install` records the installed files in the build
-directory's install log, so keep the build directory:
+Uninstall:
 
 ```sh
-sudo ninja -C ~/src/qcom-va-driver/build uninstall
-```
-
-If the build directory is gone, remove the files directly:
-
-```sh
-sudo rm -f /usr/lib/dri/v4l2_drv_video.so /usr/lib/dri/msm_drv_video.so /usr/share/doc/qcom-va-driver/README.md /usr/share/licenses/qcom-va-driver/LICENSE
+sudo rm -f /usr/lib/dri/qcom_drv_video.so /usr/lib/dri/msm_drv_video.so /usr/lib/dri/v4l2_drv_video.so /usr/share/doc/qcom-va-driver/README.md /usr/share/licenses/qcom-va-driver/LICENSE
 ```
 
 Update after changing the patches: rebuild with `meson compile` (above), then
@@ -149,8 +155,9 @@ install again.
 
 ## Using it
 
-Without installing, prefix each command with
-`LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build LIBVA_DRIVER_NAME=v4l2`.
+Prefix each command with `LIBVA_DRIVERS_PATH=$HOME/src/qcom-va-driver/build`
+(with the `msm_drv_video.so` symlink created above; omit if installed
+system-wide).
 
 ```sh
 mpv --hwdec=vaapi /tmp/test.mp4
@@ -183,30 +190,25 @@ profile" messages mpv logs while probing are harmless.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `IRIS_VAAPI_ENABLE_VP9=1` | off | advertise VP9 (crashes firmware on the second session) |
-| `IRIS_VAAPI_ENABLE_ENCODE=1` | off | expose the H.264/HEVC encoder (crashed the firmware in tests) |
-| `IRIS_VAAPI_DISABLE_HEVC=1` | off | hide HEVC |
-| `IRIS_VAAPI_NO_SESSION_LOCK=1` | off | allow parallel sessions (risks SMMU faults) |
-| `IRIS_VAAPI_SESSION_WAIT_MS` | 1000 | how long `vaCreateContext` waits for the lock before `HW_BUSY` |
-| `IRIS_VAAPI_SESSION_COOLDOWN_MS` | 500 | minimum gap between one session closing and the next opening |
 | `IRIS_VAAPI_DRAIN_MS` | 150 | `vaSyncSurface` stall before a STOP/START drain (end of stream) |
 | `IRIS_VAAPI_SETTLE_MS` | 100 | max wait in `vaEndPicture` for Chromium-style exported surfaces |
 | `IRIS_VAAPI_NO_VUI_REORDER=1` | off | do not inject the zero-reorder VUI into the synthesized SPS |
 | `IRIS_VAAPI_DEBUG=1` | off | upstream trace output (submit/decoded tokens, drains, settles) |
 | `IRIS_VAAPI_DUMP=FILE` | off | upstream: dump the bitstream sent to Iris |
-| `LIBVA_DRIVERS_PATH`, `LIBVA_DRIVER_NAME=v4l2` | | libva: driver location/name (name not needed once installed) |
+| `LIBVA_DRIVERS_PATH`, `LIBVA_DRIVER_NAME=qcom` | | libva: driver location/name (name not needed with the `msm_drv_video.so` symlink or once installed) |
 
 ## How it works on SteamOS's kernel
 
 - Upstream requires its kernel patch 0001 (decode-order output via
   `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY`). Mainline Iris does not have it
-  either (checked 2026-10-27), and neither do the other Iris VA-API projects
+  either (checked 2026-11-19 on `linux-72-deckard`), and neither do the other
+  Iris VA-API projects
   ([code002-2/sm8750-video-accel](https://github.com/code002-2/sm8750-video-accel)
   ships the same kernel patches). Without it, the firmware outputs in display
   order and withholds pictures for reordering.
 - The driver synthesizes the SPS from VA parameters (level 5.1, no VUI). The
   firmware then inferred a 16-frame reorder window and `vaSyncSurface`
-  deadlocked. Patch 0003 injects a VUI with `max_num_reorder_frames=0`
+  deadlocked. Patch 0001 injects a VUI with `max_num_reorder_frames=0`
   (HEVC: `sps_max_num_reorder_pics=0`). This affects output only, not
   reconstruction. The firmware still lags about two pictures on B-frame
   streams.
@@ -216,31 +218,25 @@ profile" messages mpv logs while probing are harmless.
   frames correct), so it is only a last resort.
 - Chromium imports every surface once and never syncs. Upstream completed
   the picture inside `vaEndPicture`, which here meant a drain on every
-  picture. Patch 0004 waits only until the firmware has consumed the
+  picture. Patch 0002 waits only until the firmware has consumed the
   bitstream (`settle`) and copies later-released pictures into the exported
   buffer during subsequent calls. Reusing a still-withheld surface detaches
   it instead of syncing (Chromium drops preroll frames after seeks).
+- Encoder frame rate: mainline `qcom-iris` 7.2 accepts encoder `VIDIOC_S_PARM`
+  on `OUTPUT_MPLANE` and returns `EINVAL` on `CAPTURE_MPLANE`. Patch 0003 sets
+  `OUTPUT` first and ignores `EINVAL` on `CAPTURE`.
 
 ## Caveats and open issues
 
-- **Chromium colours:** tested on zink, Chromium's hardware frames look
-  like they're converted with BT.601 coefficients even when the stream is
-  tagged BT.709. SMPTE bars: green 14/222/4 HW vs 0/189/0 SW, red 172/0/1 vs
-  188/0/0. Grey and black/white match exactly, and FFmpeg is bit-exact, so
-  the decoded pixels are right. The likely cause is the NV12 dmabuf→GL import
-  in Chromium/Mesa (zink) ignoring the colour-space hint. Untagged clips
-  additionally differ by ~16 levels from Chromium's software path. Not
-  investigated further. Ideas: `--use-angle=vulkan`, check which
-  `EGL_YUV_COLOR_SPACE_HINT_EXT` Chromium passes and whether zink honours
-  it.
+- **Chromium colours (resolved on Chromium 157 / Mesa 26.3.1):** the earlier
+  BT.709→BT.601 matrix mismatch seen on Chromium 156 / Mesa 26.2 is gone;
+  BT.709 SMPTE bars now match software decode within ±1 on both default
+  GL/zink and `--use-angle=vulkan`.
 - Chromium: the last ~2 pictures of a stream are only finished when the
   context is destroyed. Pictures are copied by the CPU into Chromium's
   buffers (~0.2-1 ms per 1080p frame).
-- Only one hardware decode session at a time. The second player or tab
-  decodes in software.
-- VP9 is hidden. AV1 does not exist on this decoder. Encode is hidden.
 - A firmware crash still hangs the process. Kill with `timeout -s KILL`,
-  check `dmesg`; killing a wedged process may oops or reboot the device.
+  check `dmesg`.
 
 ## Working on the patches
 
@@ -252,7 +248,7 @@ rm -f steam_frame/vaapi/patches/*.patch
 ```
 
 ```sh
-git -C steam_frame/vaapi/qcom-va-driver format-patch -o ../patches 51df9a5..steam-frame
+git -C steam_frame/vaapi/qcom-va-driver format-patch -o ../patches 0980a1d..steam-frame
 ```
 
 To build that checkout instead of the patch files, on the PC stream it into

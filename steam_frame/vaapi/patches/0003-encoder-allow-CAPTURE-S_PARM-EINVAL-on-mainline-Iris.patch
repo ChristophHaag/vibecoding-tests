@@ -1,0 +1,41 @@
+From 26d93e87525be4f70f352b597645344cd2812345 Mon Sep 17 00:00:00 2001
+From: Christoph Haag <christoph.haag@collabora.com>
+Date: Thu, 19 Nov 2026 20:47:28 +0100
+Subject: [PATCH 3/3] encoder: allow CAPTURE S_PARM EINVAL on mainline Iris
+
+Mainline Linux 7.2 qcom-iris accepts VIDIOC_S_PARM on OUTPUT_MPLANE
+for the encoder but returns EINVAL on CAPTURE_MPLANE. Set OUTPUT first
+(checked) and ignore EINVAL on CAPTURE so hardware H.264/HEVC encoding
+works on shipping kernels.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ src/encoder.cpp | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/encoder.cpp b/src/encoder.cpp
+index 2ab6bc4..2d6b978 100644
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -653,12 +653,16 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     e.control(s.hevc ? V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP : V4L2_CID_MPEG_VIDEO_H264_MIN_QP, s.min_qp);
+     e.control(s.hevc ? V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP : V4L2_CID_MPEG_VIDEO_H264_MAX_QP, s.max_qp);
+     e.configure_deblocking();
+-    for (unsigned type : {CAPTURE, OUTPUT}) {
++    for (unsigned type : {OUTPUT, CAPTURE}) {
+         v4l2_streamparm parm{};
+         parm.type = type;
+         parm.parm.output.timeperframe.numerator = s.fps_den;
+         parm.parm.output.timeperframe.denominator = s.fps_num;
+-        checked(e.fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
++        if (type == OUTPUT) {
++            checked(e.fd, VIDIOC_S_PARM, &parm, "encoder S_PARM");
++        } else if (call(e.fd, VIDIOC_S_PARM, &parm) < 0 && errno != EINVAL) {
++            checked(e.fd, VIDIOC_S_PARM, &parm, "encoder CAPTURE S_PARM");
++        }
+     }
+     // Iris sizes coded buffers differently when rate control is disabled.
+     // Refresh CAPTURE after controls, before allocating either queue.
+-- 
+2.56.1
+

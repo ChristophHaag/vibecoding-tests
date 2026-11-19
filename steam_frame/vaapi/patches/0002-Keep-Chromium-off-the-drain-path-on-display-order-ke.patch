@@ -1,7 +1,7 @@
-From 9fce49396cdc879d62a61aea050b3fc53212cb81 Mon Sep 17 00:00:00 2001
+From f83b72611bcd7ec90d1781bb60181ed738a64d66 Mon Sep 17 00:00:00 2001
 From: Christoph Haag <christoph.haag@collabora.com>
-Date: Tue, 27 Oct 2026 20:54:43 +0100
-Subject: [PATCH 4/4] Keep Chromium off the drain path on display-order kernels
+Date: Thu, 19 Nov 2026 20:47:28 +0100
+Subject: [PATCH 2/3] Keep Chromium off the drain path on display-order kernels
 
 Chromium imports each surface once (persistent export) and never calls
 vaSyncSurface, so vaEndPicture synchronizes the target to publish a
@@ -22,33 +22,31 @@ For display-order kernels:
   seek), the firmware keeps its own references, and the late CAPTURE
   buffer is discarded instead of draining.
 
-Verified with Chromium 156 (Wayland, zink): H.264 and HEVC play at full
-rate without damaged pictures or drains; every frame presented via
-requestVideoFrameCallback matches software decode at the same media
-time, including under random seeking every 0.7 s.
-
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
 ---
- src/backend.cpp  | 19 +++++++++++++--
- src/decoder.cpp  | 63 ++++++++++++++++++++++++++++++++++++++++++++++--
- src/internal.hpp |  9 ++++++-
+ src/backend.cpp  | 22 +++++++++++++++---
+ src/decoder.cpp  | 60 +++++++++++++++++++++++++++++++++++++++++++++++-
+ src/internal.hpp |  9 +++++++-
  3 files changed, 86 insertions(+), 5 deletions(-)
 
 diff --git a/src/backend.cpp b/src/backend.cpp
-index 4950a6e..8a77925 100644
+index 56fc3e6..ca50869 100644
 --- a/src/backend.cpp
 +++ b/src/backend.cpp
-@@ -710,6 +710,9 @@ API(
-                                                c->internal_profile, rt_format, render_fd,
-                                                c->session_lock);
-     }
+@@ -704,7 +704,11 @@ API(
+         int render_fd = ctx->drm_state ? static_cast<drm_state *>(ctx->drm_state)->fd : -1;
+         c->decoder = std::make_shared<Decoder>(d.device, c->width, c->height, c->decode_surfaces,
+                                                c->internal_profile, rt_format, render_fd);
+-    } if (s->pending || (s->encode_task && s->encode_task->pending)) synchronize(d, s);
++    }
 +    if (s->pending && c->entrypoint == VAEntrypointVLD)
 +        if (auto decoder = s->decoder.lock())
 +            decoder->detach(s);
-     if (s->pending || (s->encode_task && s->encode_task->pending)) synchronize(d, s);
++    if (s->pending || (s->encode_task && s->encode_task->pending)) synchronize(d, s);
      check(!s->derived_images, "surface has derived images", VA_STATUS_ERROR_SURFACE_BUSY);
      if (c->entrypoint == VAEntrypointEncSlice) {
-@@ -936,8 +939,20 @@ API(
+         synchronize(d, s);
+@@ -930,8 +934,20 @@ API(
          // Chromium's cached NativePixmap output does not call vaSyncSurface
          // after submission. Complete decode and copy before publishing success;
          // in particular, no completion fence exists for the CPU override.
@@ -72,10 +70,10 @@ index 4950a6e..8a77925 100644
          target->status = e.status;
          throw;
 diff --git a/src/decoder.cpp b/src/decoder.cpp
-index 767f300..4cd831f 100644
+index cb8ee2a..5b7108b 100644
 --- a/src/decoder.cpp
 +++ b/src/decoder.cpp
-@@ -200,7 +200,8 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
+@@ -139,7 +139,8 @@ Decoder::Decoder(const std::string &device, unsigned width, unsigned height, uns
          } else {
              // Unpatched Iris: firmware returns pictures in display order and
              // withholds some for reordering. Clients that sync in output order
@@ -85,7 +83,7 @@ index 767f300..4cd831f 100644
              decode_order_ = false;
              static std::once_flag warned;
              std::call_once(warned, [] {
-@@ -407,6 +408,8 @@ void Decoder::pump(int timeout_ms) {
+@@ -345,6 +346,8 @@ void Decoder::pump(int timeout_ms) {
          }
          check(q.buffer.index < output_.size(), "invalid OUTPUT index");
          output_[q.buffer.index]->queued = false;
@@ -94,7 +92,7 @@ index 767f300..4cd831f 100644
          if (q.buffer.flags & V4L2_BUF_FLAG_ERROR) {
              uint64_t token =
                  uint64_t(q.buffer.timestamp.tv_sec) * 1000000 + q.buffer.timestamp.tv_usec;
-@@ -508,6 +511,9 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
+@@ -446,6 +449,9 @@ void Decoder::submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Su
      q.buffer.timestamp.tv_sec = token / 1000000;
      q.buffer.timestamp.tv_usec = token % 1000000;
      checked(fd_, VIDIOC_QBUF, &q.buffer, "QBUF OUTPUT");
@@ -104,7 +102,7 @@ index 767f300..4cd831f 100644
      ++next_token_;
      slot->queued = true;
      surface->pending = true;
-@@ -570,6 +576,58 @@ void Decoder::finish() {
+@@ -508,6 +514,58 @@ void Decoder::finish() {
          pump(20);
      }
  }
@@ -163,21 +161,11 @@ index 767f300..4cd831f 100644
  void Decoder::sync(const std::shared_ptr<Surface> &surface) {
      std::unique_lock<std::mutex> lock(mutex_);
      pump(0);
-@@ -604,7 +662,8 @@ void Decoder::sync(const std::shared_ptr<Surface> &surface) {
-                    std::chrono::steady_clock::now() - progress > drain_after) {
-             // Display-order kernels withhold the last pictures of a stream
-             // until STOP. FFmpeg syncs them when flushing at end of stream, so
--            // drain after a stall. Mid-stream this drops firmware references.
-+            // drain after a stall. Mid-stream this drops firmware references;
-+            // settle() and detach() keep Chromium off this path.
-             drain();
-             progress = std::chrono::steady_clock::now();
-             pending_count = pending_.size();
 diff --git a/src/internal.hpp b/src/internal.hpp
-index 961a6ae..0a1f7c1 100644
+index bb8800f..a042a5b 100644
 --- a/src/internal.hpp
 +++ b/src/internal.hpp
-@@ -240,7 +240,8 @@ class Decoder {
+@@ -218,7 +218,8 @@ class Decoder {
      bool source_change_ = false, last_ = false;
      unsigned width_, height_, preferred_pool_size_, fourcc_;
      VAStatus failure_ = VA_STATUS_SUCCESS;
@@ -187,7 +175,7 @@ index 961a6ae..0a1f7c1 100644
      std::vector<std::shared_ptr<Memory>> output_, capture_;
      std::map<uint64_t, std::shared_ptr<Surface>> pending_;
      SurfaceCopier copier_;
-@@ -259,6 +260,12 @@ class Decoder {
+@@ -236,6 +237,12 @@ class Decoder {
      ~Decoder();
      void submit(const std::vector<uint8_t> &bytes, const std::shared_ptr<Surface> &surface);
      void sync(const std::shared_ptr<Surface> &surface);
@@ -201,5 +189,5 @@ index 961a6ae..0a1f7c1 100644
      void refresh();
  };
 -- 
-2.56.0
+2.56.1
 
