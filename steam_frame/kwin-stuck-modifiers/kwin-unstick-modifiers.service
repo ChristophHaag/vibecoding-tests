@@ -1,0 +1,13 @@
+[Unit]
+Description=Release stuck modifier keys in nested KWin (X11WindowedBackend)
+PartOf=gamescope-session.target
+After=gamescope-session.service graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/kwin-unstick-modifiers.py --watch
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=gamescope-session.target
