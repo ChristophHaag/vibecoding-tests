@@ -144,7 +144,11 @@ slower, more space-intensive fallback.
 The single environment directory contains the manager copy, metadata, downloads
 and signing keys, build logs, isolated Podman configuration/storage/runtime state,
 container file logs, and any private home or encrypted backing files. Transient
-processes and systemd cgroup scopes necessarily exist while the environment is active. A boot stamp
+processes and systemd cgroup scopes necessarily exist while the environment is active.
+If a stopped container leaves a stale `libpod-<id>.scope` transient unit behind in
+`systemd --user` (for example after an unexpected termination or desktop-session
+restart), `enter` and `stop` stop/reset that unit before starting the container so
+`crun` does not fail with `Unit ... was already loaded or has a fragment file`. A boot stamp
 discards stale runtime files after a reboot, preserving the base system and home.
 Cleanup runs inside Podman's user namespace because crun's stale `tmpmount`
 directories can be owned by subordinate UIDs, making ordinary host-user removal

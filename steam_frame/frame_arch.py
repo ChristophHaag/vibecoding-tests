@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 
 
@@ -194,6 +195,42 @@ def password_from_user(from_stdin, *, confirm=False):
     if not value or "\n" in value or "\r" in value:
         raise Error("Passphrase must be one nonempty line")
     return (value + "\n").encode()
+
+
+def systemd_environment():
+    runtime = f"/run/user/{os.getuid()}"
+    environment = os.environ.copy()
+    environment["XDG_RUNTIME_DIR"] = runtime
+    environment["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={runtime}/bus"
+    return environment
+
+
+def systemd_unit_properties(unit):
+    result = subprocess.run(
+        [
+            "systemctl", "--user", "show",
+            "-p", "LoadState", "-p", "ActiveState", "-p", "FragmentPath",
+            "--", unit,
+        ],
+        env=systemd_environment(), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, check=False,
+    )
+    if result.returncode != 0:
+        return None
+    properties = {}
+    for line in result.stdout.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            properties[key] = value
+    return properties
+
+
+def scope_is_clear(properties):
+    return (
+        properties.get("LoadState") == "not-found"
+        and properties.get("ActiveState") == "inactive"
+        and not properties.get("FragmentPath")
+    )
 
 
 class Environment:
@@ -417,6 +454,53 @@ class Environment:
                             os.close(descriptor)
                 self.podman("container", "cleanup", "--exec", session, "--rm", self.name, log=log)
         self.podman("stop", "--time", "10", self.name, log=log)
+        self.clear_stale_scope()
+
+    def clear_stale_scope(self, *, info=None):
+        """Stop and unload a lingering libpod-<id>.scope left behind by a stopped container."""
+        if self.config.get("cgroup_manager", "cgroupfs") != "systemd":
+            return
+        if not shutil.which("systemctl"):
+            return
+        if info is None:
+            info = self.inspect()
+        if info["State"]["Running"]:
+            return
+        container_id = info.get("Id", "")
+        if not re.fullmatch(r"[a-f0-9]{64}", container_id):
+            raise Error("Invalid container identifier; refusing to clear its systemd scope")
+        unit = f"libpod-{container_id}.scope"
+        properties = systemd_unit_properties(unit)
+        if properties is None or scope_is_clear(properties):
+            return
+        print(f"Clearing stale systemd scope {unit}", file=sys.stderr)
+        env = systemd_environment()
+        if properties.get("ActiveState") not in ("inactive", "failed"):
+            subprocess.run(
+                ["systemctl", "--user", "stop", "--", unit],
+                env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, check=False,
+            )
+        reset_attempted = False
+        deadline = time.monotonic() + 2.0
+        while True:
+            properties = systemd_unit_properties(unit)
+            if properties is None or scope_is_clear(properties):
+                return
+            if properties.get("ActiveState") == "failed" and not reset_attempted:
+                subprocess.run(
+                    ["systemctl", "--user", "reset-failed", "--", unit],
+                    env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, check=False,
+                )
+                reset_attempted = True
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
+
+    def start_container(self, *, info=None, log=None):
+        self.clear_stale_scope(info=info)
+        self.podman("start", self.name, log=log)
 
     def stop(self):
         if self.container_exists():
@@ -601,7 +685,7 @@ class Environment:
             self.config.update(changes or {})
             self.create_container()
             if running:
-                self.podman("start", self.name, log=log)
+                self.start_container(log=log)
                 if verify:
                     self.podman("exec", self.name, *verify, log=log)
             self.save()
@@ -613,7 +697,7 @@ class Environment:
                     self.podman("rm", "--force", self.name, log=log)
                 self.podman("rename", backup, self.name, log=log)
             if running:
-                self.podman("start", self.name, log=log)
+                self.start_container(log=log)
             self.save()
             raise
         self.podman("rm", backup, log=log)
@@ -673,7 +757,7 @@ class Environment:
         with self.lock():
             self.unlock(from_stdin)
             live_dev = self.ensure_live_dev()
-            self.podman("start", self.name, log=self.directory / "create.log")
+            self.start_container(log=self.directory / "create.log")
             if live_dev:
                 self.podman("exec", "--user", "0", self.name, "/bin/sh", "-c", LINK_DEV_BUS,
                             log=self.directory / "create.log")

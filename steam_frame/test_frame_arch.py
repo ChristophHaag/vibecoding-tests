@@ -213,5 +213,110 @@ class RunLogTests(unittest.TestCase):
             self.assertIn("old pacman output", log.read_text())
 
 
+class StaleScopeTests(unittest.TestCase):
+    CONTAINER_ID = "a" * 64
+    UNIT = f"libpod-{'a' * 64}.scope"
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.environment = frame_arch.Environment(self.temporary.name, "test")
+        self.environment.directory.mkdir()
+        self.environment.config = {"storage_driver": "overlay", "cgroup_manager": "systemd"}
+
+    def info(self, running=False, container_id=None):
+        return {
+            "Id": self.CONTAINER_ID if container_id is None else container_id,
+            "State": {"Running": running},
+        }
+
+    def clear_props(self):
+        return {"LoadState": "not-found", "ActiveState": "inactive", "FragmentPath": ""}
+
+    def active_props(self):
+        return {
+            "LoadState": "loaded",
+            "ActiveState": "active",
+            "FragmentPath": f"/run/user/1000/systemd/transient/{self.UNIT}",
+        }
+
+    def failed_props(self):
+        return {
+            "LoadState": "loaded",
+            "ActiveState": "failed",
+            "FragmentPath": f"/run/user/1000/systemd/transient/{self.UNIT}",
+        }
+
+    def test_running_container_scope_is_untouched(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties") as query, \
+                patch("subprocess.run") as run_cmd:
+            self.environment.clear_stale_scope(info=self.info(running=True))
+        query.assert_not_called()
+        run_cmd.assert_not_called()
+
+    def test_cgroupfs_container_skips_systemctl(self):
+        self.environment.config["cgroup_manager"] = "cgroupfs"
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties") as query:
+            self.environment.clear_stale_scope(info=self.info(running=False))
+        query.assert_not_called()
+
+    def test_already_clear_scope_does_nothing(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties", return_value=self.clear_props()), \
+                patch("subprocess.run") as run_cmd:
+            self.environment.clear_stale_scope(info=self.info(running=False))
+        run_cmd.assert_not_called()
+
+    def test_stale_active_scope_is_stopped_before_start(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties", side_effect=[self.active_props(), self.clear_props()]), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run_cmd, \
+                patch.object(self.environment, "inspect", return_value=self.info(running=False)), \
+                patch.object(self.environment, "podman") as podman, \
+                patch("sys.stderr"):
+            self.environment.start_container()
+        run_cmd.assert_called_once()
+        self.assertEqual(run_cmd.call_args.args[0], ["systemctl", "--user", "stop", "--", self.UNIT])
+        self.assertIs(run_cmd.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        runtime = f"/run/user/{os.getuid()}"
+        self.assertEqual(run_cmd.call_args.kwargs["env"]["XDG_RUNTIME_DIR"], runtime)
+        self.assertEqual(run_cmd.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"], f"unix:path={runtime}/bus")
+        podman.assert_called_once_with("start", "test", log=None)
+
+    def test_stale_failed_scope_is_reset_without_stop(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties", side_effect=[
+                    self.failed_props(), self.failed_props(), self.clear_props(),
+                ]), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run_cmd, \
+                patch("time.sleep"), \
+                patch("sys.stderr"):
+            self.environment.clear_stale_scope(info=self.info(running=False))
+        run_cmd.assert_called_once()
+        self.assertEqual(run_cmd.call_args.args[0], ["systemctl", "--user", "reset-failed", "--", self.UNIT])
+
+    def test_scope_becoming_failed_after_stop_is_reset_once(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"), \
+                patch("frame_arch.systemd_unit_properties", side_effect=[
+                    self.active_props(), self.failed_props(), self.clear_props(),
+                ]), \
+                patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run_cmd, \
+                patch("time.sleep"), \
+                patch("sys.stderr"):
+            self.environment.clear_stale_scope(info=self.info(running=False))
+        commands = [call.args[0] for call in run_cmd.call_args_list]
+        self.assertEqual(commands, [
+            ["systemctl", "--user", "stop", "--", self.UNIT],
+            ["systemctl", "--user", "reset-failed", "--", self.UNIT],
+        ])
+
+    def test_invalid_container_id_is_rejected(self):
+        with patch("shutil.which", return_value="/usr/bin/systemctl"):
+            with self.assertRaisesRegex(frame_arch.Error, "Invalid container identifier"):
+                self.environment.clear_stale_scope(info=self.info(running=False, container_id="not-hex"))
+
+
 if __name__ == "__main__":
     unittest.main()
